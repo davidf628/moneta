@@ -5,7 +5,13 @@ famiy budgeting information from a desktop or laptop computer.
 
 To begin this program run the command: `npm start`
 
-Then point your browser to: `http://localhost:8600/`
+To do this, you will need to make sure tha `ssh` access to the NAS is turned on through the control panel. Then to log in to the NAS, you execute the following command from a terminal:
+
+```ssh username@nasIP -p port```
+
+You'll need to navigate to the directory where moneta is stored, then run the start command
+
+*Make sure you connect using http, as https is not supported*
 
 The main database will be a **mariadb** instead of a simple text-file, and I will add some charting and
 advanced aggregation features as the program gets built out.
@@ -50,4 +56,3 @@ The main database is named **moneta_db** and this contains three tables, one for
 * **month** - the month for the budget item from an enumerated set of *January*, *February*, *March*, etc.
 * **orderbyte** - a value that allows the user to sort the budget items in any way they want
 * **account** - an ID from an account this transaction is assocated with
-

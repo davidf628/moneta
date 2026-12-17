@@ -12,10 +12,12 @@ import { get_property_list, lookup_by_id, lookup_id_by } from './src/misc.js';
 import bodyParser from 'body-parser';
 
 const app = express();
-const PORT = 8600;
+const PORT = process.env.PORT || 8600;
 
 // EJS as the template engine
 app.set('view engine', 'ejs');
+
+app.set('trust proxy', 1);
 
 // populates a variable called req.body if the user
 // is submitting a form. (The extended option is 
