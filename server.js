@@ -1,21 +1,27 @@
 import express from 'express';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
     load_preferences, save_preferences,
     get_accounts, get_available_years, get_available_months,
     get_budget_items, create_budget_item, update_budget_item, delete_budget_item,
+    get_transactions, create_transaction, update_transaction, delete_transaction,
     reorder,
 } from './src/db.js';
-import { MONTHS, parse_amount, parse_id } from './src/misc.js';
+import { MONTHS, parse_amount, parse_entry_amount, parse_id, parse_date, default_date } from './src/misc.js';
 
 const app = express();
 const PORT = process.env.PORT || 8600;
+const ROOT = path.dirname(fileURLToPath(import.meta.url));
 
 // Single-user app for now; when logins exist this comes from the session
 const USER = 'davidflenner';
 
 app.set('view engine', 'ejs');
+app.set('views', path.join(ROOT, 'views'));       // works no matter which folder node starts in
 app.set('trust proxy', 1);
 
+app.use(express.static(path.join(ROOT, 'public')));  // shared browser JS
 app.use(express.urlencoded({ extended: false }));   // HTML form posts -> req.body
 app.use(express.json());                            // fetch() JSON -> req.body
 
@@ -88,7 +94,24 @@ app.get('/', nav_context, wrap(async (req, res) => {
     const { prefs } = res.locals;
     const budget_items = await get_budget_items(
         prefs.current_account, prefs.current_year, prefs.current_month);
-    res.render('budget-items', { title: 'Budget Items', budget_items });
+    res.render('budget-items', { title: 'Budget', active_tab: 'budget', budget_items });
+}));
+
+app.get('/transactions', nav_context, wrap(async (req, res) => {
+    const { prefs } = res.locals;
+    const period = [prefs.current_account, prefs.current_year, prefs.current_month];
+    const [transactions, budget_items] = await Promise.all([
+        get_transactions(...period),
+        get_budget_items(...period),
+    ]);
+    res.render('transactions', {
+        title: 'Transactions',
+        active_tab: 'transactions',
+        transactions,
+        // choices for the "Budget item" column; blank spacer rows aren't choices
+        budget_choices: budget_items.filter((b) => b.name !== '').map(({ id, name }) => ({ id, name })),
+        new_date: default_date(prefs.current_year, prefs.current_month),
+    });
 }));
 
 app.get('/new-budget-item', nav_context, (req, res) => {
@@ -120,63 +143,90 @@ app.post('/new-budget-item', nav_context, wrap(async (req, res) => {
 
 
 // ---------------------------------------------------------------------------
-// JSON API used by the table on the budget page
+// JSON API helpers
+// ---------------------------------------------------------------------------
+
+// Thrown for bad input; the error handler turns it into a 400 JSON reply
+const bad_request = (message) => Object.assign(new Error(message), { status: 400 });
+
+function require_id(value, label = 'id') {
+    const id = parse_id(value);
+    if (id === null) throw bad_request(`Invalid ${label}`);
+    return id;
+}
+
+// Body has after_id -> { after_id }; otherwise the current period from prefs
+async function placement(body) {
+    if (body.after_id != null) return { after_id: require_id(body.after_id, 'after_id') };
+    const prefs = await load_preferences(USER);
+    return { account: prefs.current_account, year: prefs.current_year, month: prefs.current_month };
+}
+
+// Copies validated values from the request body into `fields`, for each key
+// in `parsers` that the body actually contains
+function pick_fields(body, parsers) {
+    const fields = {};
+    for (const [key, parse] of Object.entries(parsers)) {
+        if (key in body) fields[key] = parse(body[key]);
+    }
+    return fields;
+}
+
+const text = (max) => (value) => String(value ?? '').trim().slice(0, max);
+const money = (label) => (value) => {
+    const n = parse_amount(value);
+    if (n === null) throw bad_request(`Invalid ${label}`);
+    return n;
+};
+// Transaction amounts: "82.17" = money out, "+3000" = money in
+const entry_amount = (value) => {
+    const n = parse_entry_amount(value);
+    if (n === null) throw bad_request('Invalid amount (e.g. 82.17 for money out, +3000 for money in)');
+    return n;
+};
+const date = (value) => {
+    const d = parse_date(value);
+    if (d === null) throw bad_request('Invalid date (use YYYY-MM-DD)');
+    return d;
+};
+// Checkbox values: true/false (also 1/0 and "true"/"false") -> 1/0
+const flag = (value) => {
+    if ([true, 1, '1', 'true'].includes(value)) return 1;
+    if ([false, 0, '0', 'false'].includes(value)) return 0;
+    throw bad_request('Invalid checkbox value');
+};
+// '' or null means "uncategorized"
+const budgetitem_ref = (value) => (value === '' || value === null ? null : require_id(value, 'budget item'));
+
+const BUDGET_FIELDS = { name: text(100), amount: money('amount'), increment: money('increment') };
+const TRANSACTION_FIELDS = {
+    date, description: text(100), amount: entry_amount, budgetitem: budgetitem_ref,
+    local: flag,
+};
+
+
+// ---------------------------------------------------------------------------
+// JSON API: budget items
 // ---------------------------------------------------------------------------
 
 // Create an item. Body: { after_id } to insert below an existing item, or
 // { name, amount } to append to the current month. Returns the new row.
 app.post('/api/budgetitems', wrap(async (req, res) => {
-    const after_id = req.body.after_id != null ? parse_id(req.body.after_id) : null;
-    if (req.body.after_id != null && after_id === null) return res.status(400).json({ error: 'Invalid after_id' });
-
-    let fields = { after_id };
-    if (after_id === null) {
-        const prefs = await load_preferences(USER);
-        fields = {
-            account: prefs.current_account,
-            year: prefs.current_year,
-            month: prefs.current_month,
-        };
-    }
-    if (req.body.name !== undefined) fields.name = String(req.body.name).trim();
-    if (req.body.amount !== undefined) {
-        fields.amount = parse_amount(req.body.amount);
-        if (fields.amount === null) return res.status(400).json({ error: 'Invalid amount' });
-    }
-
-    const item = await create_budget_item(fields);
-    res.status(201).json(item);
+    const fields = { ...await placement(req.body), ...pick_fields(req.body, BUDGET_FIELDS) };
+    res.status(201).json(await create_budget_item(fields));
 }));
 
-// Edit one or more fields. Body: e.g. { name: "Groceries" } or { amount: "450" }.
-// Returns the updated row so the table shows exactly what was saved.
+// Edit fields, e.g. { name: "Groceries" } or { amount: "450" }. Returns the
+// saved row so the table shows exactly what was stored.
 app.patch('/api/budgetitems/:id', wrap(async (req, res) => {
-    const id = parse_id(req.params.id);
-    if (id === null) return res.status(400).json({ error: 'Invalid id' });
-
-    const fields = {};
-    if ('name' in req.body) {
-        fields.name = String(req.body.name ?? '').trim().slice(0, 100);   // column is VARCHAR(100)
-    }
-    for (const key of ['amount', 'increment']) {
-        if (key in req.body) {
-            const value = parse_amount(req.body[key]);
-            if (value === null) return res.status(400).json({ error: `Invalid ${key}` });
-            fields[key] = value;
-        }
-    }
-
-    const item = await update_budget_item(id, fields);
+    const item = await update_budget_item(require_id(req.params.id), pick_fields(req.body, BUDGET_FIELDS));
     if (!item) return res.status(404).json({ error: 'Not found' });
     res.json(item);
 }));
 
 app.delete('/api/budgetitems/:id', wrap(async (req, res) => {
-    const id = parse_id(req.params.id);
-    if (id === null) return res.status(400).json({ error: 'Invalid id' });
-
     try {
-        const deleted = await delete_budget_item(id);
+        const deleted = await delete_budget_item(require_id(req.params.id));
         if (!deleted) return res.status(404).json({ error: 'Not found' });
         res.sendStatus(204);
     } catch (err) {
@@ -188,12 +238,43 @@ app.delete('/api/budgetitems/:id', wrap(async (req, res) => {
     }
 }));
 
-// Save a new display order. Body: { table: 'budgetitems', ids: [ ...in order ] }
+
+// ---------------------------------------------------------------------------
+// JSON API: transactions
+// ---------------------------------------------------------------------------
+
+// Create a transaction. Body: { date, after_id? , description?, amount?, budgetitem? }
+// Without after_id it's appended to the current month.
+app.post('/api/transactions', wrap(async (req, res) => {
+    if (!('date' in req.body)) throw bad_request('A date is required');
+    const fields = { ...await placement(req.body), ...pick_fields(req.body, TRANSACTION_FIELDS) };
+    res.status(201).json(await create_transaction(fields));
+}));
+
+// Edit any of { date, description, amount, budgetitem, local }; returns the saved row
+app.patch('/api/transactions/:id', wrap(async (req, res) => {
+    const row = await update_transaction(require_id(req.params.id), pick_fields(req.body, TRANSACTION_FIELDS));
+    if (!row) return res.status(404).json({ error: 'Not found' });
+    res.json(row);
+}));
+
+app.delete('/api/transactions/:id', wrap(async (req, res) => {
+    const deleted = await delete_transaction(require_id(req.params.id));
+    if (!deleted) return res.status(404).json({ error: 'Not found' });
+    res.sendStatus(204);
+}));
+
+
+// ---------------------------------------------------------------------------
+// JSON API: ordering
+// ---------------------------------------------------------------------------
+
+// Save a new display order. Body: { table: 'budgetitems' | 'transactions', ids: [ ...in order ] }
 app.post('/api/reorder', wrap(async (req, res) => {
     const { table, ids } = req.body;
-    if (!Array.isArray(ids)) return res.status(400).json({ error: 'ids must be an array' });
+    if (!Array.isArray(ids)) throw bad_request('ids must be an array');
     const parsed = ids.map(parse_id);
-    if (parsed.includes(null)) return res.status(400).json({ error: 'ids must be positive integers' });
+    if (parsed.includes(null)) throw bad_request('ids must be positive integers');
 
     await reorder(table, parsed);
     res.sendStatus(204);
@@ -205,8 +286,8 @@ app.post('/api/reorder', wrap(async (req, res) => {
 // ---------------------------------------------------------------------------
 
 app.use((err, req, res, next) => {
-    console.error(err);
     const status = err.status ?? 500;
+    if (status === 500) console.error(err);
     const message = status === 500 ? 'Server error' : err.message;
     if (req.path.startsWith('/api/')) return res.status(status).json({ error: message });
     res.status(status).send(message);

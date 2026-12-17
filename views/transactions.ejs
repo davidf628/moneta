@@ -1,0 +1,164 @@
+<%- include('header') %>
+
+<div class="container-fluid">
+
+    <%- include('tabs', { action: `<button id="add-transaction" class="btn btn-primary btn-sm"><i class="bi bi-plus-lg"></i> Add transaction</button>` }) %>
+
+    <div id="transactions-table"></div>
+
+    <p class="text-muted small mt-2">
+        Double-click a cell to edit. Type amounts spent as plain numbers (82.17); put a + in front
+        of money received (+3000). Total is the running balance for the month, in the order shown; drag rows to reorder.
+    </p>
+</div>
+
+<script>
+    // Data from the server (see budget-items.ejs for why "<" is replaced)
+    const transactions  = <%- JSON.stringify(transactions).replace(/</g, '\\u003c') %>;
+    const budgetChoices = <%- JSON.stringify(budget_choices).replace(/</g, '\\u003c') %>;
+    const NEW_DATE      = '<%= new_date %>';   // starting date for a new transaction
+
+    const budgetNames = new Map(budgetChoices.map((b) => [b.id, b.name]));
+    const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+    // "2026-12-02" -> "Wed, Dec 2". Anything not in that form is shown as-is.
+    function formatDate(value) {
+        if (!ISO_DATE.test(value ?? '')) return value ?? '';
+        const [y, m, d] = value.split('-').map(Number);
+        return new Date(y, m - 1, d).toLocaleDateString('en-US',
+            { weekday: 'short', month: 'short', day: 'numeric' });
+    }
+
+    const table = new Tabulator('#transactions-table', {
+        data: transactions,
+        index: 'id',
+        layout: 'fitColumns',
+        movableRows: true,
+        editTriggerEvent: 'dblclick',
+        placeholder: 'No transactions this month yet. Use "Add transaction" to start.',
+        rowHeader: {
+            headerSort: false, resizable: false, width: 30, minWidth: 30,
+            rowHandle: true, formatter: 'handle',
+        },
+        columns: [
+            { title: 'Date', field: 'date', editor: 'date', headerSort: false, width: 130,
+              formatter: (cell) => formatDate(cell.getValue()) },
+            { title: 'Description', field: 'description', editor: 'input', headerSort: false,
+              editorParams: { elementAttributes: { maxlength: '100' } } },
+            // one click toggles and saves (no double-click needed for a checkbox)
+            { title: 'Local', field: 'local', headerSort: false, width: 80,
+              hozAlign: 'center', headerHozAlign: 'center',
+              formatter: (cell) => `<input type="checkbox" class="form-check-input m-0"
+                                           ${cell.getValue() ? 'checked' : ''} aria-label="Local transaction">`,
+              cellClick: async (e, cell) => {
+                  const row = cell.getRow();
+                  try {
+                      const saved = await api('PATCH', `/api/transactions/${row.getData().id}`,
+                                              { local: !cell.getValue() });
+                      row.update(saved);
+                  } catch (err) {
+                      cell.getRow().reformat();     // put the checkbox back
+                      alert(err.message);
+                  }
+              } },
+            { title: 'Budget item', field: 'budgetitem', headerSort: false, width: 200,
+              editor: 'list',
+              editorParams: {
+                  values: [{ label: 'Uncategorized', value: '' },
+                           ...budgetChoices.map((b) => ({ label: b.name, value: b.id }))],
+              },
+              formatter: (cell) => budgetNames.get(cell.getValue())
+                                   ?? '<span class="text-muted fst-italic">Uncategorized</span>' },
+            { title: 'Amount', field: 'amount', editor: entryEditor, headerSort: false,
+              hozAlign: 'right', headerHozAlign: 'right', width: 140,
+              formatter: (cell) => entryHtml(cell.getValue()),
+              bottomCalc: 'sum',
+              bottomCalcFormatter: (cell) => `<strong>${entryHtml(cell.getValue() ?? 0)}</strong>` },
+            // a balance, not an entry, so it keeps its minus sign when below zero
+            { title: 'Total', field: 'running', headerSort: false,
+              hozAlign: 'right', headerHozAlign: 'right', width: 140,
+              formatter: (cell) => usd.format(Number(cell.getValue()) || 0) },
+            { title: '', field: 'actions', headerSort: false, width: 90, hozAlign: 'center',
+              cssClass: 'row-actions', formatter: actionButtons,
+              cellClick: (e, cell) => {
+                  const action = e.target.closest('button')?.dataset.action;
+                  if (action === 'insert') insertBelow(cell.getRow());
+                  if (action === 'delete') deleteRow(cell.getRow());
+              } },
+        ],
+    });
+
+    // Running total: each row's Total is the sum of Amount down to that row.
+    // Computed here, not stored, so it's recalculated after anything that
+    // changes amounts or order.
+    function updateTotals() {
+        let total = 0;
+        table.blockRedraw();
+        for (const row of table.getRows('active')) {
+            total = Math.round((total + (Number(row.getData().amount) || 0)) * 100) / 100;
+            row.update({ running: total });
+        }
+        table.restoreRedraw();
+        table.recalc();
+    }
+
+    table.on('tableBuilt', updateTotals);
+    saveOrderOnMove(table, 'transactions', updateTotals);
+
+    // Save an inline edit and show what the server stored
+    table.on('cellEdited', async (cell) => {
+        if (cell.getField() === 'running') return;
+        const row = cell.getRow();
+        try {
+            const saved = await api('PATCH', `/api/transactions/${row.getData().id}`,
+                                    { [cell.getField()]: cell.getValue() });
+            row.update(saved);
+            updateTotals();
+        } catch (err) {
+            cell.restoreOldValue();
+            alert(err.message);
+        }
+    });
+
+    // "Add transaction": append a blank row for this month and start typing
+    // its description
+    document.getElementById('add-transaction').addEventListener('click', async () => {
+        try {
+            const item = await api('POST', '/api/transactions', { date: NEW_DATE });
+            const newRow = await table.addRow(item, false);
+            updateTotals();
+            newRow.scrollTo();
+            editAfterRedraw(newRow, 'description');
+        } catch (err) {
+            alert(`Couldn't add a transaction: ${err.message}`);
+        }
+    });
+
+    // "+" on a row: new transaction directly below it, on the same date
+    async function insertBelow(row) {
+        const { id, date } = row.getData();
+        try {
+            const item = await api('POST', '/api/transactions',
+                                   { after_id: id, date: ISO_DATE.test(date) ? date : NEW_DATE });
+            const newRow = await table.addRow(item, false, row);
+            updateTotals();
+            editAfterRedraw(newRow, 'description');
+        } catch (err) {
+            alert(`Couldn't add a row: ${err.message}`);
+        }
+    }
+
+    async function deleteRow(row) {
+        const { id, description } = row.getData();
+        if (!confirm(description ? `Delete "${description}"?` : 'Delete this transaction?')) return;
+        try {
+            await api('DELETE', `/api/transactions/${id}`);
+            row.delete();
+            updateTotals();
+        } catch (err) {
+            alert(err.message);
+        }
+    }
+</script>
+
+<%- include('footer') %>

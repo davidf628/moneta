@@ -2,15 +2,13 @@
 
 <div class="container-fluid">
 
-    <div class="d-flex align-items-center justify-content-between mb-3">
-        <h1 class="h3 mb-0">Budget Items</h1>
-        <a href="/new-budget-item" class="btn btn-primary"><i class="bi bi-plus-lg"></i> Add budget item</a>
-    </div>
+    <%- include('tabs', { action: `<a href="/new-budget-item" class="btn btn-primary btn-sm"><i class="bi bi-plus-lg"></i> Add budget item</a>` }) %>
 
     <div id="budget-table"></div>
 
     <p class="text-muted small mt-2">
-        Drag the handle to reorder. Double-click a name or amount to edit; Enter saves, Esc cancels.
+        Drag the handle to reorder. Double-click a name or budget amount to edit; Enter saves, Esc cancels.
+        Paid totals this month's transactions filed under each item.
     </p>
 </div>
 
@@ -19,23 +17,24 @@
     // able to close this <script> tag; JSON is otherwise valid JavaScript.
     const budgetItems = <%- JSON.stringify(budget_items).replace(/</g, '\\u003c') %>;
 
-    const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
-
-    // Small fetch wrapper: sends/receives JSON and throws with the server's
-    // error message if the request fails.
-    async function api(method, url, body) {
-        const res = await fetch(url, {
-            method,
-            headers: body ? { 'Content-Type': 'application/json' } : {},
-            body: body ? JSON.stringify(body) : undefined,
-        });
-        if (!res.ok) {
-            let message = `Request failed (${res.status})`;
-            try { message = (await res.json()).error ?? message; } catch {}
-            throw new Error(message);
-        }
-        return res.status === 204 ? null : res.json();
+    // A row with no name and $0 is a spacer: its money columns stay blank
+    function isSpacer(cell) {
+        const { name, amount } = cell.getRow().getData();
+        return name === '' && Number(amount) === 0;
     }
+
+    const totalHtml = (cell) => `<strong>${usd.format(cell.getValue() ?? 0)}</strong>`;
+
+    function remainingHtml(value) {
+        const n = Number(value) || 0;
+        return n < 0 ? `<span class="text-danger">${usd.format(n)}</span>` : usd.format(n);
+    }
+
+    // Remaining = Budget - Paid, kept as a field so the footer can total it
+    function remainingOf(data) {
+        return Math.round(((Number(data.amount) || 0) - (Number(data.paid) || 0)) * 100) / 100;
+    }
+    budgetItems.forEach((item) => { item.remaining = remainingOf(item); });
 
     const table = new Tabulator('#budget-table', {
         data: budgetItems,
@@ -52,19 +51,22 @@
             { title: 'Name', field: 'name', editor: 'input', headerSort: false,
               editorParams: { elementAttributes: { maxlength: '100' } } },
             { title: 'Budget', field: 'amount', editor: 'input', headerSort: false,
-              hozAlign: 'right', headerHozAlign: 'right', width: 160,
-              // a row with no name and $0 is a spacer: leave the amount blank
-              formatter: (cell) => {
-                  const { name, amount } = cell.getRow().getData();
-                  return name === '' && Number(amount) === 0 ? '' : usd.format(amount);
-              },
+              hozAlign: 'right', headerHozAlign: 'right', width: 140,
+              formatter: (cell) => isSpacer(cell) ? '' : usd.format(cell.getValue()),
+              bottomCalc: 'sum', bottomCalcFormatter: totalHtml },
+            // total of this month's transactions filed under the item
+            { title: 'Paid', field: 'paid', headerSort: false,
+              hozAlign: 'right', headerHozAlign: 'right', width: 140,
+              formatter: (cell) => isSpacer(cell) ? '' : usd.format(cell.getValue() ?? 0),
+              bottomCalc: 'sum', bottomCalcFormatter: totalHtml },
+            // Budget - Paid: black while budget is left, red once overpaid
+            { title: 'Remaining', field: 'remaining', headerSort: false,
+              hozAlign: 'right', headerHozAlign: 'right', width: 140,
+              formatter: (cell) => isSpacer(cell) ? '' : remainingHtml(cell.getValue()),
               bottomCalc: 'sum',
-              bottomCalcFormatter: (cell) => `<strong>${usd.format(cell.getValue() ?? 0)}</strong>` },
+              bottomCalcFormatter: (cell) => `<strong>${remainingHtml(cell.getValue() ?? 0)}</strong>` },
             { title: '', field: 'actions', headerSort: false, width: 90, hozAlign: 'center',
-              cssClass: 'row-actions',
-              formatter: () => `
-                  <button data-action="insert" title="Insert row below"><i class="bi bi-plus-lg text-success"></i></button>
-                  <button data-action="delete" title="Delete"><i class="bi bi-x-lg text-danger"></i></button>`,
+              cssClass: 'row-actions', formatter: actionButtons,
               cellClick: (e, cell) => {
                   const action = e.target.closest('button')?.dataset.action;
                   if (action === 'insert') insertBelow(cell.getRow());
@@ -73,6 +75,8 @@
         ],
     });
 
+    saveOrderOnMove(table, 'budgetitems');
+
     // Save an inline edit. The server answers with the saved row (e.g. an
     // amount of "1,200.5" comes back as 1200.5), which replaces the local copy.
     table.on('cellEdited', async (cell) => {
@@ -80,36 +84,20 @@
         try {
             const saved = await api('PATCH', `/api/budgetitems/${row.getData().id}`,
                                     { [cell.getField()]: cell.getValue() });
-            row.update(saved);
+            row.update({ ...saved, remaining: remainingOf(saved) });
             row.reformat();             // refresh the spacer-row formatting
-            table.recalc();             // refresh the total
+            table.recalc();             // refresh the totals
         } catch (err) {
             cell.restoreOldValue();
             alert(err.message);
         }
     });
 
-    // After a drag, send the full new order. If saving fails, reload so the
-    // page shows the order that's actually in the database.
-    table.on('rowMoved', async () => {
-        const ids = table.getRows().map((r) => r.getData().id);
-        try {
-            await api('POST', '/api/reorder', { table: 'budgetitems', ids });
-        } catch (err) {
-            alert(`Couldn't save the new order: ${err.message}`);
-            location.reload();
-        }
-    });
-
     async function insertBelow(row) {
         try {
             const item = await api('POST', '/api/budgetitems', { after_id: row.getData().id });
-            const newRow = await table.addRow(item, false, row);
-            // The new row makes the table taller, and Tabulator redraws every
-            // row when its size changes, which closes any open editor. That
-            // redraw happens during the next frame, so open the editor in the
-            // frame after it.
-            requestAnimationFrame(() => requestAnimationFrame(() => newRow.getCell('name').edit()));
+            const newRow = await table.addRow({ ...item, remaining: remainingOf(item) }, false, row);
+            editAfterRedraw(newRow, 'name');
         } catch (err) {
             alert(`Couldn't add a row: ${err.message}`);
         }

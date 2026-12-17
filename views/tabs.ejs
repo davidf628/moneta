@@ -1,0 +1,19 @@
+<%#
+  Budget / Transactions switcher. The page passes `active_tab` ('budget' or
+  'transactions'); `action` is optional HTML for a button on the right.
+%>
+<div class="d-flex align-items-end justify-content-between border-bottom mb-3">
+    <ul class="nav nav-tabs border-0">
+        <li class="nav-item">
+            <a class="nav-link <%= active_tab === 'budget' ? 'active' : '' %>" href="/">
+                <i class="bi bi-pie-chart"></i> Budget
+            </a>
+        </li>
+        <li class="nav-item">
+            <a class="nav-link <%= active_tab === 'transactions' ? 'active' : '' %>" href="/transactions">
+                <i class="bi bi-receipt"></i> Transactions
+            </a>
+        </li>
+    </ul>
+    <div class="pb-2"><%- typeof action !== 'undefined' ? action : '' %></div>
+</div>
