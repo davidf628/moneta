@@ -1,258 +1,131 @@
 <%- include('header') %>
 
-  <div class="container-fluid">
+<div class="container-fluid">
 
-  <h1>Budget Items</h1>
+    <div class="d-flex align-items-center justify-content-between mb-3">
+        <h1 class="h3 mb-0">Budget Items</h1>
+        <a href="/new-budget-item" class="btn btn-primary"><i class="bi bi-plus-lg"></i> Add budget item</a>
+    </div>
 
-  <div id="budget-table"></div>
+    <div id="budget-table"></div>
 
-  <% if (budget_items.length === 0) { %>
-    <p>No budget items found.</p>
-  <% } else { %>
-    <table class="table table-striped table-hover table-sm table-bordered">
-      <thead>
-        <tr>
-          <th></th>
-          <th>Name</th>
-          <th style="text-align:center">Budget</th>
-          <th style="text-align:center">Actions</th>
-        </tr>
-      </thead>
-      <tbody class="table-group-divider">
-      <% budget_items.forEach(budget_item => { %>
-        <% if (budget_item.orderbyte != -1) { %>
-            <tr>
-
-                <% let name = `cb_budgetitem_${budget_item.id}` %>
-                <td><input type="checkbox" name="<%= name %>"></td>
-                <td><%= budget_item.name %></td>
-                <td style="text-align: right"><%= budget_item.name == "" ? "" : budget_item.amount.toLocaleString('us-US', { style: 'currency', currency: 'USD' }) %></td>
-                <td style="text-align: center">
-   
-                    <!-- Move Up -->
-                    <button class="btn btn-sm btn-outline-secondary moveup-btn" title="Move up" dbid="<%=budget_item.id%>">
-                    <i class="bi bi-caret-up"></i>
-                    </button>
-
-                    <!-- Move Down -->
-                    <button class="btn btn-sm btn-outline-secondary movedown-btn" title="Move down" dbid="<%=budget_item.id%>">
-                    <i class="bi bi-caret-down"></i>
-                    </button>
-
-                    <!-- Add Above -->
-                    <button class="btn btn-sm btn-outline-primary" title="Insert above">
-                        <i class="bi bi-chevron-double-up"></i>
-                    </button>
-
-                    <!-- Add Below -->
-                    <button class="btn btn-sm btn-outline-primary insert-below-btn" title="Insert below" dbid="<%=budget_item.id%>">
-                        <i class="bi bi-chevron-double-down"></i>
-                    </button>
-                    <button class="btn btn-sm btn-outline-danger delete-btn" title="Delete" dbid="<%=budget_item.id%>">
-                        <i class="bi bi-x-lg"></i>
-                    </button>
-
-                </td>
-
-            </tr>
-        <% } %>
-        <% }) %>
-      </tbody>
-    </table>
-  <% } %>
-
-<form action="/new-budget-item">
-    <button type="submit" class="btn btn-primary float-end">Add Budget Item</button>
-</form>
+    <p class="text-muted small mt-2">
+        Drag the handle to reorder. Double-click a name or amount to edit; Enter saves, Esc cancels.
+    </p>
 </div>
 
 <script>
-  let budgetItems = '<%- JSON.stringify(budget_items) %>';
-  budgetItems = JSON.parse(budgetItems);
-  budgetItems = budgetItems.filter(x => x.orderbyte >= 0);
-  
+    // Rows from the server. The replace() keeps a "<" inside a name from being
+    // able to close this <script> tag; JSON is otherwise valid JavaScript.
+    const budgetItems = <%- JSON.stringify(budget_items).replace(/</g, '\\u003c') %>;
 
-  // Create Tabulator
-  const table = new Tabulator("#budget-table", {
-    data: budgetItems,
-    movableRows: true, 
-    layout: "fitColumns",
-    editTriggerEvent: "dblclick",
-    selectableRows: true,
-    selectableRowsRangeMode: "click",
-    rowClick:function(e, row){
-        row.toggleSelect(); //toggle row selected state on row click
-    },
-    rowHeader: { headerSort: false, resizable: false, minWidth: 30, width: 30, rowHandle: true, formatter: "handle" },
-    columns: [
-      { title: "Budget", field: "name", editor: "input" }, // editable
-      { title: "Amount ($)", field: "amount", editor: "input", hozAlign: "right",
-            formatter: "money", formatterParams:{
-                decimal: ".",
-                thousand: ",",
-                symbol: "$ ",
-                symbolAfter: "",
-                negativeSign: true,
-                precision: 2,
-            } 
-      }, // editable
-      {
-            title:"Actions",
-            width: 100,
-            hozAlign:"center",
-            formatter:function(cell, formatterParams, onRendered){
-                return `
-                    <button><i class="btn-insert fa-solid fa-plus" style="color:green"></i></button>
-                    <button><i class="btn-delete fa-solid fa-xmark" style="color:red;"></i></button>
-                `;
-            },
-            cellClick: async function(e, cell) {
-                let row = cell.getRow();
+    const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
 
-                if(e.target.classList.contains("btn-delete")) {
-                    if (confirm('Are you sure you want to delete this row?')) {
-                        const id = cell.getRow().getData().id;
-                        console.log(`deleting row ... ${id}`);
-                        const res = await deleteRow(id);
-                        if (res.ok) {
-                            row.delete(); // Remove row from DOM
-                        } else {
-                            alert('Error deleting row');                    
-                        }
-                    }
-                }
-
-                if(e.target.classList.contains("btn-insert")){
-                    let data = { name: "", amount: 0 };
-                    cell.getTable().addRow(data, false, row);
-                }
-            }
-        },
-    ],
-  });
-</script>
-
-<script>
-
-    function insertRowAfter(row) {
-        const table = row.closest("table"); // get parent table
-        const newRow = table.insertRow(row.rowIndex + 1);
-
-        // Copy structure (number of cells)
-        for (let i = 0; i < row.cells.length; i++) {
-            const newCell = newRow.insertCell(i);
-            newCell.textContent = ''; 
+    // Small fetch wrapper: sends/receives JSON and throws with the server's
+    // error message if the request fails.
+    async function api(method, url, body) {
+        const res = await fetch(url, {
+            method,
+            headers: body ? { 'Content-Type': 'application/json' } : {},
+            body: body ? JSON.stringify(body) : undefined,
+        });
+        if (!res.ok) {
+            let message = `Request failed (${res.status})`;
+            try { message = (await res.json()).error ?? message; } catch {}
+            throw new Error(message);
         }
-
-        return newRow;
+        return res.status === 204 ? null : res.json();
     }
 
-    async function deleteRow(id) {
-        return await fetch(`/delete/${id}`, { method: 'DELETE' });
+    const table = new Tabulator('#budget-table', {
+        data: budgetItems,
+        index: 'id',
+        layout: 'fitColumns',
+        movableRows: true,
+        editTriggerEvent: 'dblclick',
+        placeholder: 'No budget items for this month yet.',
+        rowHeader: {
+            headerSort: false, resizable: false, width: 30, minWidth: 30,
+            rowHandle: true, formatter: 'handle',
+        },
+        columns: [
+            { title: 'Name', field: 'name', editor: 'input', headerSort: false,
+              editorParams: { elementAttributes: { maxlength: '100' } } },
+            { title: 'Budget', field: 'amount', editor: 'input', headerSort: false,
+              hozAlign: 'right', headerHozAlign: 'right', width: 160,
+              // a row with no name and $0 is a spacer: leave the amount blank
+              formatter: (cell) => {
+                  const { name, amount } = cell.getRow().getData();
+                  return name === '' && Number(amount) === 0 ? '' : usd.format(amount);
+              },
+              bottomCalc: 'sum',
+              bottomCalcFormatter: (cell) => `<strong>${usd.format(cell.getValue() ?? 0)}</strong>` },
+            { title: '', field: 'actions', headerSort: false, width: 90, hozAlign: 'center',
+              cssClass: 'row-actions',
+              formatter: () => `
+                  <button data-action="insert" title="Insert row below"><i class="bi bi-plus-lg text-success"></i></button>
+                  <button data-action="delete" title="Delete"><i class="bi bi-x-lg text-danger"></i></button>`,
+              cellClick: (e, cell) => {
+                  const action = e.target.closest('button')?.dataset.action;
+                  if (action === 'insert') insertBelow(cell.getRow());
+                  if (action === 'delete') deleteRow(cell.getRow());
+              } },
+        ],
+    });
+
+    // Save an inline edit. The server answers with the saved row (e.g. an
+    // amount of "1,200.5" comes back as 1200.5), which replaces the local copy.
+    table.on('cellEdited', async (cell) => {
+        const row = cell.getRow();
+        try {
+            const saved = await api('PATCH', `/api/budgetitems/${row.getData().id}`,
+                                    { [cell.getField()]: cell.getValue() });
+            row.update(saved);
+            row.reformat();             // refresh the spacer-row formatting
+            table.recalc();             // refresh the total
+        } catch (err) {
+            cell.restoreOldValue();
+            alert(err.message);
+        }
+    });
+
+    // After a drag, send the full new order. If saving fails, reload so the
+    // page shows the order that's actually in the database.
+    table.on('rowMoved', async () => {
+        const ids = table.getRows().map((r) => r.getData().id);
+        try {
+            await api('POST', '/api/reorder', { table: 'budgetitems', ids });
+        } catch (err) {
+            alert(`Couldn't save the new order: ${err.message}`);
+            location.reload();
+        }
+    });
+
+    async function insertBelow(row) {
+        try {
+            const item = await api('POST', '/api/budgetitems', { after_id: row.getData().id });
+            const newRow = await table.addRow(item, false, row);
+            // The new row makes the table taller, and Tabulator redraws every
+            // row when its size changes, which closes any open editor. That
+            // redraw happens during the next frame, so open the editor in the
+            // frame after it.
+            requestAnimationFrame(() => requestAnimationFrame(() => newRow.getCell('name').edit()));
+        } catch (err) {
+            alert(`Couldn't add a row: ${err.message}`);
+        }
     }
 
-    // Event listener for delete buttons
-    document.addEventListener('DOMContentLoaded', () => {
-        document.querySelectorAll('.delete-btn').forEach(btn => {
-            btn.addEventListener('click', async (e) => {
-                const row = e.target.closest('tr');
-                const id = btn.getAttribute('dbid');
-
-                if (confirm('Are you sure you want to delete this row?')) {
-                    const res = await fetch(`/delete/${id}`, { method: 'DELETE' });
-                    if (res.ok) {
-                        row.remove(); // Remove row from the DOM
-                    } else {
-                        alert('Error deleting row');
-                    }
-                }
-            });
-        });
-    });
-
-    // Event listener for Move Up buttons
-    document.addEventListener('DOMContentLoaded', () => {
-        document.querySelectorAll('.moveup-btn').forEach(btn => {
-            btn.addEventListener('click', async (e) => {
-                const row = e.target.closest('tr');
-                const id = btn.getAttribute('dbid');
-                const payload = {
-                    id: id,
-                    table: 'budgetitems'
-                }
-                const res = await fetch(`/moveup`, { 
-                    method: 'POST', 
-                    headers: {
-                        'Content-Type': 'application/json'
-                    },
-                    body: JSON.stringify(payload)
-                });
-                if (res.ok) {
-                    const prevRow = row.previousElementSibling; // find the one above
-                    if (prevRow) {
-                        row.parentNode.insertBefore(row, prevRow); // insert this row before the one above
-                    }
-                } else {
-                    alert('Error moving row');
-                }
-            });
-        });
-    });
-
-    // Event listener for Move Down buttons
-    document.addEventListener('DOMContentLoaded', () => {
-        document.querySelectorAll('.movedown-btn').forEach(btn => {
-            btn.addEventListener('click', async (e) => {
-                const row = e.target.closest('tr');
-                const payload = {
-                    id: btn.getAttribute('dbid'),
-                    table: 'budgetitems'
-                }
-                const res = await fetch(`/movedown`, { 
-                    method: 'POST', 
-                    headers: {
-                        'Content-Type': 'application/json'
-                    },
-                    body: JSON.stringify(payload)
-                });
-                if (res.ok) {
-                    const nextRow = row.nextElementSibling;
-                    if (nextRow) {
-                        row.parentNode.insertBefore(nextRow, row);
-                    }
-                } else {
-                    alert('Error moving row');
-                }
-            });
-        });
-    });
-
-    // Event listener for Insert Below buttons
-    document.addEventListener('DOMContentLoaded', () => {
-        document.querySelectorAll('.insert-below-btn').forEach(btn => {
-            btn.addEventListener('click', async (e) => {
-                const row = e.target.closest('tr');
-                const payload = {
-                    id: btn.getAttribute('dbid'),
-                    table: 'budgetitems'
-                }
-                const res = await fetch(`/insertbelow`, { 
-                    method: 'POST', 
-                    headers: {
-                        'Content-Type': 'application/json'
-                    },
-                    body: JSON.stringify(payload)
-                });
-                if (res.ok) {
-                    window.location.reload();//fetch("/");
-                    //insertRowAfter(row);
-                } else {
-                    alert('Error inserting row');
-                }
-            });
-        });
-    });
-
+    async function deleteRow(row) {
+        const { id, name } = row.getData();
+        if (!confirm(name ? `Delete "${name}"?` : 'Delete this row?')) return;
+        try {
+            await api('DELETE', `/api/budgetitems/${id}`);
+            row.delete();
+            table.recalc();
+        } catch (err) {
+            alert(err.message);
+        }
+    }
 </script>
 
 <%- include('footer') %>
